@@ -23,6 +23,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Two workouts that start close together keep two Garmin activities in the TypeScript engine too. The second of a back-to-back pair could take the first one's activity, through the merge match (it overlaps) or the start-time lookup (it starts within the window), and with merge on its sets replaced the first workout's. Python was fixed in #797. Engine: `findMergeMatch` takes `excludeActivityIds`, `SyncStore` gains an optional `knownGarminActivityIds(exceptHevyId)`, and `syncOneWorkout` passes those ids to the merge match, the start-time lookup and the upload's resolve. A workout's own earlier activity stays findable, and a store without the method, or a failed read, behaves as before. Web: the Postgres store answers it from `synced_workouts` and `pending_uploads`, the same query as the Python backends (#820).
+
 - A workout merged into a watch recording shows Garmin's own calories and heart rate. The description and the ledger carried the engine's estimate, and a merge has no heart-rate samples, so that estimate assumed 90 bpm for the whole workout: 647 kcal in the description, 720 on the same activity in Garmin, and no average heart rate. Engine: `CandidateActivity` keeps `calories`, `averageHR` and `maxHR` from Garmin's activity list, and `mergeIntoWatchActivity`'s outcome carries them as `measured` (rounded, null when missing or 0, and null altogether for our own uploads). A merge, the `describe` strategy, the in-place merge after an HR backup failure, and a Resync of a watch recording write them, Garmin's values winning over heart rate found for a Resync, and the heart line shows the max when Garmin has one (`❤️ avg 118 · max 162 bpm`); `generateDescription` takes it as an optional fourth argument. Where Garmin has no value the estimate stands, but with no heart rate at all the kcal line is left out and the ledger's `calories` is null. The ledger has no max HR column, so the max is in the description only. Uploads, merges into our own uploads and Resyncs of them are unchanged (#805).
 - A resync no longer moves a workout to the top of the Workouts and History pages. It kept the activity but reset `synced_at`, which both pages date and sort rows by, so a workout from days ago jumped to the top and its original sync time was lost. The engine now passes `resync: true` to `markSynced` on the `targetActivityId` path only; the web store then keeps `synced_at` and records `resynced_at`, a new column, and the rows show it after the date ("Oct 7, 10:56 AM · resynced Oct 9, 02:52 PM"), on a line of its own on narrow screens. `GET /api/workouts` carries `resynced_at` as an optional field. The web app uses engine 0.14.0, which passes the flag (#709).
 - The Routines page shows which Hevy routines are already on Garmin. After a refresh, a synced routine used to read **Sync to Garmin** again, as if it were a second routine. It now reads **Re-sync** and "on Garmin", taken from the synced table below it (#735).
@@ -38,6 +40,73 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The README said the cron route is `POST /api/cron/sync`. It is `GET`; a POST answers 405. The Self-hosting section now shows the call and says that `GITHUB_PAT` plus `GITHUB_REPO` send the run to GitHub Actions instead (#657).
 - `init` no longer reports a Garmin login it could not save. It checks the token folder can be written before asking for the password, and says so if the token file did not appear afterwards. In Docker on Linux a host folder that Docker created belongs to root, and the image runs as uid 999, so the login was lost and every later run failed with "No cached tokens" (#651, #653).
 - The Docker section of the README mounts both folders for `init`, recommends named volumes, explains uid 999 for host folders, and tells docker-compose users how to reuse their old volumes (#651, #652).
+
+## [0.22.0 (npm)] - 2026-12-04
+
+### Added
+
+- The staged webhook sync is in the engine, moved from the web app so any long-running host can stage its webhook the same way: wait, try merge-only up to the last attempt, and upload a fresh activity only on that one. `runStagedSync`, `startStagedSync`, `webhookRetryConfig` and `WEBHOOK_DEFAULTS` keep their behaviour and the `WEBHOOK_*` variable names. An attempt answers with any result that has a `status` (and the workout, for the next attempt and the log), so `SyncOneResult` and a host's own answer both fit, and `deps.log` takes the runner's lines (#832).
+- `appCacheLockBackend(sql)` keeps the sync lock in the `app_cache` table, under the key the web app already uses (`sync_lock:<name>`). Taking a free or stale lock is one conditional upsert, so of several runs that start together exactly one wins, where the web app's store reads the row and then writes it. Release and renew match on the holder's token. It takes any tagged-template SQL function (postgres.js, Neon, or a wrapper over `pg`) (#832).
+- A long run keeps its lock. `LockBackend` gains an optional `renew`, the handle a `renew()`, and `withSyncLock` a `maxHoldMs`: while the work runs, the lock is renewed three times per stale period until `maxHoldMs` has passed since it was taken. A run that hangs past the cap can still be taken over, and a crashed run stops renewing at once. Without `maxHoldMs` nothing changes (#832).
+
+## [0.21.0 (npm)] - 2026-12-04
+
+### Added
+
+- Hevy routines to Garmin planned workouts in the engine, moved from the web app so any host can use them. `routineToGarminWorkout` builds the workout as before (supersets, a repeat block for uniform sets, rest steps, kg or lb, the description marker) and now takes `customMappings`, so the user's own exercise mappings apply to routines as they do to workouts. `routineGateway(client)` holds the planned-workout calls (create, list, read, delete, schedule, unschedule) over one rate limiter, and a delete Garmin answers with 404 resolves as `gone`. `syncRoutine`, `syncAllRoutines`, `scheduleRoutine`, `unscheduleRoutine`, `removeRoutine` and `reconcileMissingRoutines` work over a `RoutineStore` the host implements, so each host keeps its own tables. `parseWorkoutLibrary`, `staleWorkoutIds`, `workoutContentHash`, `recurringDates` and `todayInZone` come along. The content hash is computed in plain TypeScript and still matches Python's byte for byte (#829).
+- `deleteConnectApi(client, path)` sends a connectapi DELETE with one token refresh on a 401, and `GarminHttpError` carries the status of a request that failed (#829).
+
+### Changed
+
+- Booking a routine on a date it is already booked on leaves the existing entry and reports `already`, so asking twice never makes two calendar entries. Taking a routine off a date removes every entry on that date (#829).
+
+## [0.20.0 (npm)] - 2026-12-04
+
+### Added
+
+- `resendIntoActivity(gateway, workout, activityId, options, deps)` sends a synced workout's current version into the Garmin activity it synced to, without the engine's `SyncStore`, so a host with its own record of synced workouts can resend an edited workout. It is the resync that `syncOneWorkout` runs for `targetActivityId` (#701): the activity is read by id and found in Garmin's list by id, the sets are pushed with the backup and read-back, and it is renamed and described. It answers `resent` with what it wrote, `missing` when the activity is gone, `error` with the reason, or `dry_run`. Nothing is ever matched by time, uploaded or deleted. `keepWatchSets` leaves a watch recording's own sets as the `describe` strategy does, and the heart rate is asked for only after the sets are in (#827).
+- `nameActivity(gateway, workout, activityId, options)` renames an activity after the workout and writes its description, with Garmin's own calories and heart rate on a watch recording. Both `syncOneWorkout` and `resendIntoActivity` use it (#827).
+
+### Changed
+
+- `syncOneWorkout`'s resync path and its finish after a merge now go through `resendIntoActivity` and `nameActivity`. What they do and return is unchanged (#827).
+
+## [0.19.0 (npm)] - 2026-12-04
+
+### Added
+
+- `parseStartDate`, `withinSyncWindow` and a per-workout `isWithinSyncWindow` give the sync start date's rule, moved into the engine from the web app (#647) so any host applies the same one. A stored value that is not a `YYYY-MM-DD` date means no window, the date is the start of that day in UTC, a workout on that day is kept, and so is one whose start time cannot be read (#825).
+- `editedSinceSync(updatedAt, syncedUpdatedAt)` says whether a synced workout was edited in Hevy after it synced, and `timestampSeconds` is the reading it compares by, moved from the web app's Edited in Hevy badge (#701). Both are compared in whole seconds, a time with no zone is UTC, and a version that was never recorded or cannot be read is never reported as edited (#825).
+
+## [0.18.0 (npm)] - 2026-12-04
+
+### Added
+
+- `syncWorkoutPhotos` puts a workout's Hevy photos on the Garmin activity it synced to, moved into the engine from the web app (#237) so any host can run the same step. The record of what went up is a `PhotoStore`, with `sqlPhotoStore` over the `synced_media` table (`SYNCED_MEDIA_TABLE` creates it). The upload is passed in as garmin-auth's `uploadActivityImage`. `photoActivityId`, `photoUrlRefusal`, `imageMediaUrls`, `PHOTO_HOSTS` and `MAX_PHOTO_BYTES` come with it. The web app keeps its own copy until its pin reaches this release.
+- `unmappedExercises(workouts, custom)` lists the exercises that would reach Garmin as Unknown, most frequent first. A name with a user mapping is never listed, matched by its exact name, its case or its letters and digits, the way `lookupExercise` matches it (the web app's list matched only the lowercase name).
+- `EXERCISE_CATEGORY_NAMES`, `EXERCISE_CATEGORY_OPTIONS` and `exerciseCategoryName` give Garmin's exercise categories with readable names, for a mapping picker. A test checks each id against the FIT profile.
+
+## [0.17.0 (npm)] - 2026-12-04
+
+### Added
+
+- `findMergeMatch` takes `excludeActivityIds`, and `SyncStore` gains an optional `knownGarminActivityIds(exceptHevyId)`.
+
+### Fixed
+
+- Two workouts that start close together keep two Garmin activities. `syncOneWorkout` asks the store which activities the ledger gives to other workouts and passes them to the merge match, the in-place fallback merge, the start-time lookup and the upload's resolve, so the second of a back-to-back pair no longer takes the first one's activity or replaces its sets. A store without the method, or a failed read, behaves as before (#820).
+
+## [0.16.0 (npm)] - 2026-12-04
+
+### Fixed
+
+- A merge into a watch recording carries the values Garmin measured. `CandidateActivity` keeps `calories`, `averageHR` and `maxHR` from Garmin's activity list, `garminMeasured()` returns them rounded (null when missing or 0, and null altogether for our own uploads), and `mergeIntoWatchActivity`'s outcome carries them as `measured`. `generateDescription` takes them as an optional fourth argument, so a caller writes Garmin's calories and heart rate instead of the 90 bpm estimate a merge without heart-rate samples used to produce (#805).
+
+## [0.15.0 (npm)] - 2026-10-18
+
+### Fixed
+
+- A merge into a watch recording keeps the watch's own set and rest timing. Hevy's API sends no per-set time for strength sets, so the merge gave every set a made-up duration scaled to the activity, and every set came out the same length. `mergeIntoWatchActivity` now maps Hevy's sets onto the watch's active sets by position with `applyExistingTiming` and writes only the exercise names, reps and weights, keeping each set's start time and duration from the watch. When the two disagree on the number of sets, the made-up timing stands. The new option `preserveWatchTiming` (default `true`) turns it off (#748).
 
 ## [0.14.0 (npm)] - 2026-10-12
 
